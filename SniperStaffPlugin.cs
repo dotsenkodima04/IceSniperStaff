@@ -24,6 +24,13 @@ namespace SniperStaff
     //  Sound: the FIRE sound stays vanilla. The RELOAD sound is a custom 1s clip
     //  ("reload_sfx" in the asset bundle) played during the LAST second of the
     //  reload, and cut short if the reload is interrupted (see ReloadSoundPatch).
+    //
+    //  Two balance/recipe modes, chosen ONCE at registration:
+    //    * Wizardry installed  -> WizardTable_TW recipe + "Sniper" baseline stats.
+    //    * Wizardry absent      -> Galdr Table (piece_magetable) recipe in the spirit
+    //                              of the vanilla Staff of Frost, + "Sniper.NoWizardry"
+    //                              stats (~+35% over baseline, faster reload).
+    //  See the CHANGELOG block at the bottom of this file for the full v1.0.0 diff.
     // ============================================================================
 
     [BepInPlugin(PluginGUID, PluginName, PluginVersion)]
@@ -35,7 +42,7 @@ namespace SniperStaff
         // therzieMods Wizardry — soft dependency; recipe uses its prefabs when present.
         public const string WizardryGUID = "Therzie.Wizardry";
         public const string PluginName = "Ice Sniper Staff";
-        public const string PluginVersion = "0.9.0";
+        public const string PluginVersion = "1.0.0";
 
         internal static ManualLogSource Log;
         private readonly Harmony _harmony = new Harmony(PluginGUID);
@@ -59,11 +66,15 @@ namespace SniperStaff
         private const string IconName = "icon_icestaff";
 
         // Cached projectile prefab that the staff will actually fire. Resolved at
-        // registration from a list of candidate prefab names (first that exists wins).
+        // world load (warmup) and lazily on first fire, NOT at registration.
         internal static GameObject StaffProjectile;
 
         // Custom reload audio clip, loaded from the bundle at registration.
         internal static AudioClip ReloadClip;
+
+        // Resolved ONCE at registration: is therzieMods Wizardry installed?
+        // Drives both the recipe branch and which stat set is read (see Eff* below).
+        private static bool _wizardry;
 
         // Candidate projectile prefabs, in priority order. Our custom one comes first;
         // the rest are fallbacks in case cloning failed.
@@ -82,6 +93,7 @@ namespace SniperStaff
             "staff_fireball_projectile",   // last-resort fallback so the staff still fires
         };
 
+        // ---- shared tuning (also used as the Wizardry-mode baseline) ----
         internal static ConfigEntry<float> Damage;
         internal static ConfigEntry<float> PierceDamage;
         internal static ConfigEntry<float> FrostDamage;
@@ -96,6 +108,15 @@ namespace SniperStaff
         internal static ConfigEntry<bool> FlatShot;
         internal static ConfigEntry<bool> NoExplosion;
         internal static ConfigEntry<float> ProjectileScale;
+
+        // ---- NoWizardry overrides: used ONLY when Wizardry is absent ----
+        internal static ConfigEntry<float> NW_PierceDamage;
+        internal static ConfigEntry<float> NW_FrostDamage;
+        internal static ConfigEntry<float> NW_PierceDamagePerLevel;
+        internal static ConfigEntry<float> NW_FrostDamagePerLevel;
+        internal static ConfigEntry<float> NW_Velocity;
+        internal static ConfigEntry<float> NW_EitrCost;
+        internal static ConfigEntry<float> NW_ReloadTime;
 
         private static readonly Dictionary<string, Color> MaterialColors = new Dictionary<string, Color>
         {
@@ -131,6 +152,7 @@ namespace SniperStaff
 
         private void BindConfig()
         {
+            // ---- shared / Wizardry-mode baseline ----
             Damage = Config.Bind("Sniper", "DamageMultiplier", 1f, "Damage multiplier applied at fire time (1 = use raw values below).");
             PierceDamage = Config.Bind("Sniper", "PierceDamage", 70f, "Pierce damage per shot (quality 1).");
             FrostDamage = Config.Bind("Sniper", "FrostDamage", 170f, "Frost damage per shot (quality 1).");
@@ -145,12 +167,41 @@ namespace SniperStaff
             FlatShot = Config.Bind("Sniper", "FlatShot", true, "Remove projectile gravity for a flat line.");
             NoExplosion = Config.Bind("Sniper", "NoExplosion", true, "Strip the AoE so it's a clean single-target dart.");
             ProjectileScale = Config.Bind("Sniper", "ProjectileScale", 1.4f, "Visual size multiplier for the projectile (1 = vanilla).");
+
+            // ---- Standalone (no Wizardry) tuning: ~+35% over the Wizardry baseline. ----
+            // These are read INSTEAD OF the "Sniper" values above when Wizardry is NOT
+            // installed. Accuracy and DamageMultiplier are shared across both modes and
+            // are intentionally NOT duplicated here.
+            NW_PierceDamage = Config.Bind("Sniper.NoWizardry", "PierceDamage", 95f, "Pierce damage per shot (quality 1) when Wizardry is absent.");
+            NW_FrostDamage = Config.Bind("Sniper.NoWizardry", "FrostDamage", 230f, "Frost damage per shot (quality 1) when Wizardry is absent.");
+            NW_PierceDamagePerLevel = Config.Bind("Sniper.NoWizardry", "PierceDamagePerLevel", 14f, "Extra pierce per upgrade level when Wizardry is absent.");
+            NW_FrostDamagePerLevel = Config.Bind("Sniper.NoWizardry", "FrostDamagePerLevel", 20f, "Extra frost per upgrade level when Wizardry is absent.");
+            NW_Velocity = Config.Bind("Sniper.NoWizardry", "Velocity", 300f, "Projectile speed when Wizardry is absent.");
+            NW_EitrCost = Config.Bind("Sniper.NoWizardry", "EitrCost", 40f, "Eitr cost per shot when Wizardry is absent.");
+            NW_ReloadTime = Config.Bind("Sniper.NoWizardry", "ReloadTime", 1.7f, "Reload time when Wizardry is absent (lower = faster).");
         }
+
+        // ---- Effective stat accessors --------------------------------------------
+        // Pick the NoWizardry override when Wizardry is absent, else the baseline.
+        // _wizardry is set in RegisterStaff before any of these are read.
+        private static float EffPierce => _wizardry ? PierceDamage.Value : NW_PierceDamage.Value;
+        private static float EffFrost => _wizardry ? FrostDamage.Value : NW_FrostDamage.Value;
+        private static float EffPiercePerLvl => _wizardry ? PierceDamagePerLevel.Value : NW_PierceDamagePerLevel.Value;
+        private static float EffFrostPerLvl => _wizardry ? FrostDamagePerLevel.Value : NW_FrostDamagePerLevel.Value;
+        private static float EffEitr => _wizardry ? EitrCost.Value : NW_EitrCost.Value;
+        private static float EffReload => _wizardry ? ReloadTime.Value : NW_ReloadTime.Value;
+        // internal: read by AttackFirePatch at fire time.
+        internal static float EffVelocity => _wizardry ? Velocity.Value : NW_Velocity.Value;
 
         private void RegisterStaff()
         {
             try
             {
+                // Decide the mode ONCE, before recipe/stat setup reads it.
+                _wizardry = Chainloader.PluginInfos.ContainsKey(WizardryGUID);
+                Log.LogInfo("Wizardry detected: " + _wizardry +
+                            " (mode: " + (_wizardry ? "Wizardry baseline" : "standalone / Galdr Table, buffed") + ").");
+
                 _bundle = AssetUtils.LoadAssetBundleFromResources(BundleName, Assembly.GetExecutingAssembly());
                 if (_bundle == null)
                 {
@@ -229,16 +280,18 @@ namespace SniperStaff
             }
         }
 
-        // Builds the crafting recipe. Prefers the therzieMods Wizardry station and
-        // materials when that mod is installed; otherwise falls back to a vanilla forge.
+        // Builds the crafting recipe.
+        //   * Wizardry installed -> WizardTable_TW station + therzieMods materials.
+        //   * Wizardry absent     -> Galdr Table (piece_magetable), in the spirit of
+        //                            the vanilla Staff of Frost (StaffIceShards).
+        // Reads the cached _wizardry flag (set in RegisterStaff), NOT a local lookup.
         private static ItemConfig BuildRecipe()
         {
-            bool wizardry = Chainloader.PluginInfos.ContainsKey(WizardryGUID);
             RequirementConfig[] reqs;
             string station;
             int stationLevel;
 
-            if (wizardry)
+            if (_wizardry)
             {
                 station = "WizardTable_TW";
                 stationLevel = 4;
@@ -253,15 +306,21 @@ namespace SniperStaff
             }
             else
             {
-                station = "forge";
+                // Galdr Table, in the spirit of the vanilla Staff of Frost (StaffIceShards),
+                // but tuned for the buffed standalone version.
+                // NOTE: verify these prefab names against LogOutput.log for your build.
+                //   station "piece_magetable" = Galdr Table.
+                //   "Eitr" is the Refined Eitr item id (Mistlands).
+                station = "piece_magetable";
                 stationLevel = 1;
                 reqs = new[]
                 {
-                    new RequirementConfig { Item = "YggdrasilWood", Amount = 20, AmountPerLevel = 10, Recover = true },
-                    new RequirementConfig { Item = "Eitr",          Amount = 16, AmountPerLevel =  8, Recover = true },
-                    new RequirementConfig { Item = "Crystal",       Amount =  6, AmountPerLevel =  3, Recover = true },
+                    new RequirementConfig { Item = "YggdrasilWood", Amount = 10, AmountPerLevel = 5, Recover = true },
+                    new RequirementConfig { Item = "FreezeGland",   Amount =  6, AmountPerLevel = 3, Recover = true },
+                    new RequirementConfig { Item = "Eitr",          Amount = 12, AmountPerLevel = 5, Recover = true }, // Refined Eitr
+                    new RequirementConfig { Item = "Iron",          Amount =  4, AmountPerLevel = 2, Recover = true },
                 };
-                Log.LogWarning("Recipe: Wizardry NOT installed -> using vanilla fallback recipe at forge.");
+                Log.LogWarning("Recipe: Wizardry NOT installed -> Galdr Table (piece_magetable) lvl 1, frost-staff recipe.");
             }
 
             return new ItemConfig
@@ -276,6 +335,8 @@ namespace SniperStaff
 
         // Copies crossbow combat behaviour from CrossbowArbalest onto our staff and
         // applies the sniper-specific tuning (single fast ice bolt, eitr cost, no ammo).
+        // Stats are read via the Eff* accessors so the NoWizardry override set is used
+        // automatically when Wizardry is absent.
         private void ConfigureWeapon(GameObject prefab, GameObject vanilla)
         {
             ItemDrop drop = prefab.GetComponent<ItemDrop>();
@@ -301,7 +362,7 @@ namespace SniperStaff
 
             // RELOAD: set our configured reload time directly. m_reloadTime is a public
             // field on Attack; the game reads it via GetWeaponLoadingTime().
-            shared.m_attack.m_reloadTime = ReloadTime.Value;
+            shared.m_attack.m_reloadTime = EffReload;
             shared.m_attack.m_reloadStaminaDrain = 0f;
             shared.m_attack.m_reloadEitrDrain = 0f; // eitr is spent on the shot, not on reload
 
@@ -320,11 +381,11 @@ namespace SniperStaff
             dmg.m_damage = 0f;
             dmg.m_blunt = 0f;
             dmg.m_slash = 0f;
-            dmg.m_pierce = PierceDamage.Value;
+            dmg.m_pierce = EffPierce;
             dmg.m_chop = 0f;
             dmg.m_pickaxe = 0f;
             dmg.m_fire = 0f;
-            dmg.m_frost = FrostDamage.Value;
+            dmg.m_frost = EffFrost;
             dmg.m_lightning = 0f;
             dmg.m_poison = 0f;
             dmg.m_spirit = 0f;
@@ -335,11 +396,11 @@ namespace SniperStaff
             dmgPerLvl.m_damage = 0f;
             dmgPerLvl.m_blunt = 0f;
             dmgPerLvl.m_slash = 0f;
-            dmgPerLvl.m_pierce = PierceDamagePerLevel.Value;
+            dmgPerLvl.m_pierce = EffPiercePerLvl;
             dmgPerLvl.m_chop = 0f;
             dmgPerLvl.m_pickaxe = 0f;
             dmgPerLvl.m_fire = 0f;
-            dmgPerLvl.m_frost = FrostDamagePerLevel.Value;
+            dmgPerLvl.m_frost = EffFrostPerLvl;
             dmgPerLvl.m_lightning = 0f;
             dmgPerLvl.m_poison = 0f;
             dmgPerLvl.m_spirit = 0f;
@@ -354,18 +415,15 @@ namespace SniperStaff
 
             // --- AMMO: remove the bolt requirement; charge Eitr instead ---
             shared.m_ammoType = "";                              // game no longer looks for a bolt item
-            shared.m_attack.m_attackEitr = EitrCost.Value;       // vanilla Attack spends this & blocks shot if too low
+            shared.m_attack.m_attackEitr = EffEitr;              // vanilla Attack spends this & blocks shot if too low
             shared.m_attack.m_attackStamina = 0f;                // magic weapon: no stamina to fire
             shared.m_attack.m_drawStaminaDrain = 0f;             // and no stamina while "loading"
 
-            // --- PROJECTILE: the arbalest gets its projectile from the loaded bolt;
-            //     since we removed bolts, give the STAFF its own projectile. ---
-            StaffProjectile = ResolveProjectile();
-            if (StaffProjectile != null)
-                shared.m_attack.m_attackProjectile = StaffProjectile;
-            else
-                Log.LogError("No projectile candidate found in ZNetScene! Staff cannot fire. " +
-                             "Check candidate names against LogOutput / prefab list.");
+            // --- PROJECTILE: assigned later, NOT here. ZNetScene prefabs don't exist
+            //     at registration, so BuildCustomProjectile/ResolveProjectile run at
+            //     world load (EnsureProjectileReady, on the loading screen) and lazily
+            //     on the first shot (AttackFirePatch). Assigning here would only ever
+            //     pick a fallback or NULL, so it was removed. ---
 
             // --- our identity / tuning ---
             shared.m_name = "$item_runestaff_sniper";
@@ -382,15 +440,15 @@ namespace SniperStaff
                         ", animState=" + shared.m_animationState +
                         ", ammoType='" + shared.m_ammoType + "'" +
                         ", attackEitr=" + shared.m_attack.m_attackEitr +
-                        ", reloadTime=" + shared.m_attack.m_reloadTime +
-                        ", projectile=" + (shared.m_attack.m_attackProjectile != null
-                            ? shared.m_attack.m_attackProjectile.name : "NULL"));
-            Log.LogDebug("VERIFY damage -> pierce=" + shared.m_damages.m_pierce +
+                        ", reloadTime=" + shared.m_attack.m_reloadTime + ").");
+            Log.LogDebug("VERIFY stats (" + (_wizardry ? "Wizardry" : "NoWizardry") + ") -> " +
+                        "pierce=" + shared.m_damages.m_pierce +
                         " frost=" + shared.m_damages.m_frost +
                         " | perLevel pierce=" + shared.m_damagesPerLevel.m_pierce +
                         " frost=" + shared.m_damagesPerLevel.m_frost +
+                        " | velocity=" + EffVelocity +
                         " | maxQuality=" + shared.m_maxQuality +
-                        " (multiplier at fire=" + Damage.Value + ")");
+                        " (multiplier at fire=" + Damage.Value + ").");
         }
 
         // ZNetScene-safe projectile setup. Triggered at world load (DungeonDB.Start)
@@ -415,6 +473,22 @@ namespace SniperStaff
             {
                 Log.LogWarning("EnsureProjectileReady: still using fallback '" +
                                (StaffProjectile != null ? StaffProjectile.name : "NULL") + "'.");
+            }
+
+            // Push the resolved projectile into the staff's SHARED attack template now,
+            // on the loading screen. Without this, the shared template's projectile is
+            // still null when the game copies it into the per-shot Attack on the FIRST
+            // shot -> "Object you want to instantiate is null". (AttackFirePatch also
+            // sets the per-shot working copy as a belt-and-braces guard.)
+            if (StaffProjectile != null)
+            {
+                GameObject staff = PrefabManager.Instance.GetPrefab(NewPrefab);
+                ItemDrop drop = staff != null ? staff.GetComponent<ItemDrop>() : null;
+                if (drop != null)
+                {
+                    drop.m_itemData.m_shared.m_attack.m_attackProjectile = StaffProjectile;
+                    Log.LogDebug("EnsureProjectileReady: shared m_attackProjectile set -> " + StaffProjectile.name + ".");
+                }
             }
 
             ApplyFireSound();
@@ -695,9 +769,28 @@ namespace SniperStaff
                 SniperStaffPlugin.EnsureProjectileReady();
             }
             if (SniperStaffPlugin.StaffProjectile != null)
+            {
+                // CRITICAL: FireProjectileBurst instantiates __instance.m_attackProjectile
+                // (the per-shot working copy on THIS Attack), which the game already
+                // copied from the shared template BEFORE this Prefix runs. On the very
+                // first shot the shared template's projectile wasn't assigned yet, so the
+                // working copy is null -> "Object you want to instantiate is null".
+                // Writing BOTH the working copy and the shared template fixes shot #1.
+                __instance.m_attackProjectile = SniperStaffPlugin.StaffProjectile;
                 atk.m_attackProjectile = SniperStaffPlugin.StaffProjectile;
+            }
+            else
+            {
+                // No projectile resolved yet: let vanilla handle it (it will skip the
+                // instantiate when null) rather than throwing. Should only happen if
+                // ZNetScene isn't ready, which is not the case at fire time.
+                SniperStaffPlugin.Log.LogWarning("AttackFirePatch: projectile still null at fire; shot skipped.");
+                return;
+            }
 
-            float vel = SniperStaffPlugin.Velocity.Value;
+            // Velocity uses the effective (mode-aware) value; accuracy & multiplier
+            // are shared across both modes.
+            float vel = SniperStaffPlugin.EffVelocity;
             float acc = SniperStaffPlugin.Accuracy.Value;
 
             __instance.m_projectileVel = vel;
@@ -775,4 +868,76 @@ namespace SniperStaff
             UnityEngine.Object.Destroy(go, SniperStaffPlugin.ReloadClip.length + 0.1f);
         }
     }
+
+    // ============================================================================
+    //  CHANGELOG — v1.0.0 (standalone/Galdr-Table mode, first-shot fix, cleanup)
+    // ----------------------------------------------------------------------------
+    //  ADDED
+    //   * _wizardry: bool field, resolved ONCE in RegisterStaff
+    //     (Chainloader.PluginInfos.ContainsKey(WizardryGUID)). Replaces the local
+    //     lookup that used to live inside BuildRecipe.
+    //   * Config section "Sniper.NoWizardry": NW_PierceDamage, NW_FrostDamage,
+    //     NW_PierceDamagePerLevel, NW_FrostDamagePerLevel, NW_Velocity, NW_EitrCost,
+    //     NW_ReloadTime. Used ONLY when Wizardry is absent (~+35% over baseline,
+    //     reload 2.0 -> 1.7s). Accuracy & DamageMultiplier are shared, not duplicated.
+    //   * Eff* accessors (EffPierce/EffFrost/EffPiercePerLvl/EffFrostPerLvl/EffEitr/
+    //     EffReload/EffVelocity): pick NoWizardry override when _wizardry == false.
+    //
+    //  FIXED
+    //   * First-shot "ArgumentException: The Object you want to instantiate is null"
+    //     in Attack.FireProjectileBurst. Cause: the game copies m_attackProjectile
+    //     from the shared template into the per-shot Attack BEFORE AttackFirePatch
+    //     runs; on shot #1 the shared template's projectile was still null, so the
+    //     per-shot working copy was null at Instantiate time (eitr was spent, but no
+    //     bolt spawned). Fix: (a) EnsureProjectileReady now writes the resolved
+    //     projectile into the staff's SHARED m_attackProjectile on the loading screen;
+    //     (b) AttackFirePatch sets BOTH __instance.m_attackProjectile (per-shot copy)
+    //     and the shared template. Either alone closes shot #1; both = belt & braces.
+    //     VERIFIED: clean logs in both modes (no instantiate-null), first shot fires.
+    //
+    //  CHANGED
+    //   * BuildRecipe(): no-Wizardry branch now crafts on the Galdr Table
+    //     ("piece_magetable", lvl 1) with a frost-staff recipe (YggdrasilWood,
+    //     FreezeGland, Refined Eitr ["Eitr"], Iron) instead of the old forge recipe.
+    //   * ConfigureWeapon(): reads Eff* instead of the raw "Sniper" .Value fields for
+    //     pierce/frost/per-level/eitr/reload. Verify-log now prints the active mode.
+    //   * AttackFirePatch.Prefix(): velocity now reads SniperStaffPlugin.EffVelocity
+    //     instead of Velocity.Value.
+    //
+    //  REMOVED
+    //   * The projectile-resolve block inside ConfigureWeapon (StaffProjectile =
+    //     ResolveProjectile(); assign to m_attackProjectile). It ran at registration
+    //     when ZNetScene is empty, so it only ever produced a fallback/NULL. The real
+    //     assignment happens at world load (EnsureProjectileReady) and lazily on first
+    //     fire (AttackFirePatch). Pure dead code; removal changes no runtime behaviour.
+    //
+    //  POTENTIAL CONFLICTS / THINGS TO WATCH AFTER THESE CHANGES
+    //   1. Prefab/item NAMES to verify against LogOutput.log for YOUR build:
+    //        - "piece_magetable"  (Galdr Table station). If wrong, the recipe silently
+    //          won't appear at the bench. Jotunn logs an unresolved-station warning.
+    //        - "YggdrasilWood", "FreezeGland", "Eitr" (Refined Eitr), "Iron"
+    //          (vanilla item ids). A typo here = Jotunn can't resolve the requirement
+    //          -> no recipe. (Confirmed resolving cleanly in the no-Wizardry log:
+    //          "Adding 1 custom recipes to the ObjectDB", no missing-item warnings.)
+    //   2. fixReference:true on AddItem resolves these $-keys/prefab names at the
+    //      ObjectDB pass. If a name above is bad, the WHOLE item may fail to register,
+    //      not just the recipe. Check the log line "Registered RuneStaffSniper".
+    //   3. Config-file migration: existing users keep their old [Sniper] values. The
+    //      new [Sniper.NoWizardry] section is written with DEFAULTS on first run after
+    //      the update. Anyone who tuned [Sniper] for a no-Wizardry game will now get
+    //      the buffed NoWizardry numbers instead — tell users to re-check the new
+    //      section, or their balance silently changes.
+    //   4. Mode is locked at registration (game start). Installing/removing Wizardry
+    //      mid-session does NOT re-evaluate _wizardry; a full restart is required for
+    //      the recipe/stat set to switch. (Same lifecycle as before — just now it also
+    //      governs stats, not only the recipe.)
+    //   5. EffVelocity is internal (was: Velocity read directly). If any other patch
+    //      or external assembly read SniperStaffPlugin.Velocity for the *effective*
+    //      speed, point it at EffVelocity instead, or it'll get the baseline in
+    //      no-Wizardry mode.
+    //   6. Wizardry-mode behaviour is intended to be byte-for-byte unchanged. If you
+    //      see a Wizardry game behaving differently, the most likely cause is the
+    //      reload-time path (now EffReload) — confirm EffReload returns ReloadTime.Value
+    //      when _wizardry == true.
+    // ============================================================================
 }
